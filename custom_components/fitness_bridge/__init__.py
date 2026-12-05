@@ -4,7 +4,7 @@ from __future__ import annotations
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import config_validation as cv, device_registry as dr
 
 from .client import FitnessBridgeClient
 from .pairing import register_pairing
@@ -19,7 +19,7 @@ from .const import (
 )
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-_PLATFORMS: list[Platform] = [Platform.SENSOR]
+_PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BUTTON]
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -61,6 +61,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """
     client = _client_from_entry(hass, entry)
     entry.runtime_data = client
+    dr.async_get(hass).async_get_or_create(config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN,entry.entry_id)},name="Fitness",manufacturer="Fitness")
     try:
         register_pairing(hass)
         if entry.data.get(CONF_SERVER_WS_URL):

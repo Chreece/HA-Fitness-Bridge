@@ -410,6 +410,9 @@ class FitnessBridgeClient:
         self._send_lock = asyncio.Lock()
         self._subscriptions: set[str] = set()
         self._state_unsub: Callable[[], None] | None = None
+        self.profile_snapshot_received = False
+        self.control_profiles = {}
+        self._requests = {}
         self._mirror_entities: dict[str, dict[str, Any]] = {}
         self._mirror_profile_entities: dict[str, set[str]] = {}
         self._mirror_listeners: set[Callable[[], None]] = set()
@@ -619,6 +622,7 @@ class FitnessBridgeClient:
         delay = 1.0
         session = async_get_clientsession(self.hass)
         while not self._stop.is_set():
+            poll = None
             try:
                 async with session.ws_connect(
                     self.url,
@@ -657,17 +661,24 @@ class FitnessBridgeClient:
                     # Fitness will republish the authoritative active profiles; this
                     # prevents a profile deleted while disconnected from reappearing
                     # from stale HA-side memory after reconnect.
+                    self.profile_snapshot_received = False
+                    self.control_profiles = {}
                     self._mirror_entities.clear()
                     self._fitness_playback.clear()
                     self._mirror_profile_entities.clear()
                     self._notify_mirror_listeners()
+                    poll = asyncio.create_task(self._poll_profiles(ws)) if payload.get("profile_controls") else None
                     async for message in ws:
                         if message.type == WSMsgType.TEXT:
                             try:
                                 request = message.json()
                             except Exception:
                                 continue
-                            if isinstance(request, dict) and request.get("type") == "bridge/request":
+                            if isinstance(request,dict) and request.get("type")=="fitness/result":
+                                future=self._requests.get(request.get("id"))
+                                if future and not future.done():
+                                    future.set_result(request)
+                            if isinstance(request, dict) and request.get("type") == "bridge/request" and not payload.get("personal"):
                                 self.hass.async_create_task(self._handle_request(request))
                         elif message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}:
                             break
@@ -677,7 +688,15 @@ class FitnessBridgeClient:
                 if not self._stop.is_set():
                     _LOGGER.debug("Fitness server bridge disconnected: %s", err)
             finally:
+                self.profile_snapshot_received = False
                 self._ws = None
+                if poll is not None:
+                    poll.cancel()
+                    await asyncio.gather(poll,return_exceptions=True)
+                for future in self._requests.values():
+                    if not future.done():
+                        future.cancel()
+                self.control_profiles={}
                 for session_id in tuple(self._bluetooth_clients):
                     await self._bluetooth_disconnect(session_id)
                 self._remove_state_listener()
@@ -696,6 +715,45 @@ class FitnessBridgeClient:
             return
         async with self._send_lock:
             await ws.send_json(_json_safe(payload))
+
+    async def _fitness_request(self, kind, **fields):
+        if not self.connected:
+            raise RuntimeError("Fitness disconnected")
+        key=uuid.uuid4().hex
+        future=asyncio.get_running_loop().create_future()
+        self._requests[key]=future
+        try:
+            await self._ws.send_json({"type":kind,"id":key,**fields})
+            reply=await asyncio.wait_for(future,60)
+            if reply.get("error"):
+                raise RuntimeError(reply["error"])
+            return reply["result"]
+        finally:
+            self._requests.pop(key,None)
+
+    async def _poll_profiles(self, ws):
+        personal_profiles=set()
+        while self._ws is ws and not ws.closed:
+            try:
+                profiles=(await self._fitness_request("fitness/profiles",mirror=self.entity_mirror_enabled))["profiles"]
+                if self.entity_mirror_enabled:
+                    ids={pid for pid,row in profiles.items() if "entities" in row}
+                    for pid in personal_profiles-ids:
+                        self._clear_mirror(pid)
+                    for pid in ids:
+                        self._publish_mirror(pid,profiles[pid]["entities"],replace=True)
+                    personal_profiles=ids
+                self.profile_snapshot_received=True
+                self.control_profiles={pid:row["name"] for pid,row in profiles.items() if row.get("controls")}
+                self._notify_mirror_listeners()
+            except (TimeoutError,KeyError,ValueError,RuntimeError,ClientError):
+                self.profile_snapshot_received=False
+                self.control_profiles={}
+                for pid in personal_profiles:
+                    self._clear_mirror(pid)
+                personal_profiles.clear()
+                self._notify_mirror_listeners()
+            await asyncio.sleep(10)
 
     async def _handle_request(self, request: dict[str, Any]) -> None:
         request_id = str(request.get("id") or "")

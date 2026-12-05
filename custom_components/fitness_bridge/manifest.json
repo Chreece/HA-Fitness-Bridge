@@ -1,6 +1,9 @@
 {
   "domain": "fitness_bridge",
   "name": "HA-Fitness Bridge",
+  "after_dependencies": [
+    "bluetooth"
+  ],
   "codeowners": [
     "@Chreece"
   ],
@@ -15,5 +18,5 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/Chreece/HA-Fitness-Bridge/issues",
   "requirements": [],
-  "version": "0.31.0a2"
+  "version": "0.31.0a3"
 }
