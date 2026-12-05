@@ -1,6 +1,9 @@
 {
   "domain": "fitness_bridge",
   "name": "HA-Fitness Bridge",
+  "after_dependencies": [
+    "bluetooth"
+  ],
   "codeowners": [
     "@Chreece"
   ],
