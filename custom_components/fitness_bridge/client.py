@@ -22,6 +22,7 @@ from homeassistant.helpers import area_registry as ar, device_registry as dr, en
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import DEFAULT_ALLOWED_SERVICE_DOMAINS
+from .validation import bridge_identity
 
 _LOGGER = logging.getLogger(__name__)
 PROTOCOL_VERSION = 1
@@ -68,6 +69,22 @@ def _state_payload(state) -> dict[str, Any] | None:
         "last_changed": state.last_changed.isoformat() if state.last_changed else "",
         "last_updated": state.last_updated.isoformat() if state.last_updated else "",
     }
+
+
+def _fitness_owned_entity(hass: HomeAssistant, entity_id: str) -> bool:
+    """Keep projected Fitness data out of generic HA-to-Fitness exports.
+
+    Registry ownership survives entity renames. A grant to publish a profile
+    into HA must not also grant another Fitness connection access to it.
+    """
+    entry = er.async_get(hass).async_get(entity_id)
+    return entry is not None and entry.platform == "fitness_bridge"
+
+
+def _exported_state_payload(hass: HomeAssistant, state) -> dict[str, Any] | None:
+    if state is None or _fitness_owned_entity(hass, state.entity_id):
+        return None
+    return _state_payload(state)
 
 
 def _area_id_for(hass: HomeAssistant, entity_id: str) -> str:
@@ -394,11 +411,19 @@ class FitnessBridgeClient:
         token: str,
         allowed_service_domains: set[str] | None = None,
         entity_mirror_enabled: bool = True,
+        server_id: str = "",
+        connection_id: str = "",
+        instance_id: str = "",
+        identity_callback=None,
     ) -> None:
         self.hass = hass
         self.url = url
         self.token = token
         self.entity_mirror_enabled = bool(entity_mirror_enabled)
+        self.server_id = server_id
+        self.connection_id = connection_id
+        self.instance_id = instance_id
+        self._identity_callback = identity_callback
         self.allowed_service_domains = {
             str(value).strip().lower()
             for value in (allowed_service_domains or set(DEFAULT_ALLOWED_SERVICE_DOMAINS))
@@ -411,7 +436,11 @@ class FitnessBridgeClient:
         self._subscriptions: set[str] = set()
         self._state_unsub: Callable[[], None] | None = None
         self.profile_snapshot_received = False
+        self.profile_names = {}
         self.control_profiles = {}
+        self._profile_refresh = asyncio.Event()
+        self._profile_generation = 0
+        self._polled_profiles = set()
         self._requests = {}
         self._mirror_entities: dict[str, dict[str, Any]] = {}
         self._mirror_profile_entities: dict[str, set[str]] = {}
@@ -440,17 +469,19 @@ class FitnessBridgeClient:
             except Exception:
                 continue
 
-    def _publish_mirror(self, profile_id: str, entities: Any, *, replace: bool) -> dict[str, Any]:
+    def _validated_mirror(self, profile_id: str, entities: Any) -> dict[str, dict[str, Any]]:
         if not self.entity_mirror_enabled:
             raise PermissionError("Fitness entity mirroring is disabled")
         profile_id = str(profile_id or "").strip().lower()
         if not _MIRROR_PROFILE_RE.fullmatch(profile_id):
             raise ValueError("invalid mirror profile id")
         prefix = f"sensor.fitness_{profile_id}_"
-        rows = entities if isinstance(entities, list) else []
+        if not isinstance(entities, list):
+            raise ValueError("invalid mirrored entity list")
+        rows = entities
         if len(rows) > 256:
             raise ValueError("too many mirrored entities")
-        new_ids: set[str] = set()
+        clean = {}
         for raw in rows:
             if not isinstance(raw, dict):
                 continue
@@ -464,11 +495,16 @@ class FitnessBridgeClient:
                 clean_attrs = {}
             clean_attrs["fitness_profile_id"] = profile_id
             clean_attrs["fitness_source"] = "fitness_server"
-            self._mirror_entities[entity_id] = {
+            clean[entity_id] = {
                 "entity_id": entity_id, "state": state, "attributes": clean_attrs,
                 "profile_id": profile_id,
             }
-            new_ids.add(entity_id)
+        return clean
+
+    def _publish_mirror(self, profile_id: str, entities: Any, *, replace: bool) -> dict[str, Any]:
+        clean = self._validated_mirror(profile_id, entities)
+        new_ids = set(clean)
+        self._mirror_entities.update(clean)
         previous = self._mirror_profile_entities.get(profile_id, set())
         removed = 0
         if replace:
@@ -480,6 +516,71 @@ class FitnessBridgeClient:
             self._mirror_profile_entities.setdefault(profile_id, set()).update(new_ids)
         self._notify_mirror_listeners()
         return {"profile_id": profile_id, "published": len(new_ids), "removed": removed}
+
+    def _invalidate_profiles(self):
+        self._profile_generation += 1
+        self.profile_snapshot_received = False
+        self.profile_names = {}
+        self.control_profiles = {}
+        self._mirror_entities.clear()
+        self._mirror_profile_entities.clear()
+        self._polled_profiles.clear()
+        self._notify_mirror_listeners()
+
+    def _accept_identity(self, payload):
+        server_id = bridge_identity(payload.get("server_id"), optional=True)
+        connection_id = bridge_identity(payload.get("connection_id"), optional=True)
+        if self.server_id and server_id != self.server_id:
+            raise RuntimeError("The Fitness server identity changed; create a new connection")
+        if self.connection_id and connection_id != self.connection_id:
+            raise RuntimeError("The Fitness connection identity changed; pair this connection again")
+        if bool(server_id) != bool(connection_id):
+            raise RuntimeError("Incomplete Fitness connection identity")
+        self.server_id, self.connection_id = server_id, connection_id
+        if server_id and self._identity_callback and self._identity_callback(server_id, connection_id):
+            raise RuntimeError("Fitness identity saved; reloading the connection")
+
+    def _apply_profiles(self, result):
+        if not isinstance(result, dict):
+            raise ValueError("Invalid Fitness profile snapshot")
+        profiles = result.get("profiles")
+        if not isinstance(profiles, dict) or len(profiles) > 256:
+            raise ValueError("Invalid Fitness profile snapshot")
+        if self.server_id and (result.get("server_id") != self.server_id
+                               or result.get("connection_id") != self.connection_id):
+            raise ValueError("Fitness profile snapshot belongs to another connection")
+        names, controls, entities, by_profile = {}, {}, {}, {}
+        for pid, row in profiles.items():
+            if not isinstance(pid, str) or not _MIRROR_PROFILE_RE.fullmatch(pid) or not isinstance(row, dict):
+                raise ValueError("Invalid Fitness profile")
+            name = str(row.get("name") or pid)[:256]
+            names[pid] = name
+            if row.get("controls") is True:
+                controls[pid] = name
+            if self.entity_mirror_enabled and "entities" in row:
+                clean = self._validated_mirror(pid, row["entities"])
+                for value in clean.values():
+                    value["attributes"]["fitness_profile_name"] = name
+                entities.update(clean)
+                by_profile[pid] = set(clean)
+        if self.server_id:
+            # Modern snapshots contain the complete authorized projection for
+            # shared and personal connections, including explicit withdrawals.
+            self._mirror_entities = entities
+            self._mirror_profile_entities = by_profile
+        else:
+            # Older v1 shared peers push their metrics separately. Reconcile
+            # only the profiles which their pull snapshot explicitly owns.
+            for pid in self._polled_profiles | set(by_profile):
+                for eid in self._mirror_profile_entities.pop(pid, set()):
+                    self._mirror_entities.pop(eid, None)
+            self._mirror_entities.update(entities)
+            self._mirror_profile_entities.update(by_profile)
+        self._polled_profiles = set(by_profile)
+        self.profile_names = names
+        self.control_profiles = controls
+        self.profile_snapshot_received = True
+        self._notify_mirror_listeners()
 
     def _clear_mirror(self, profile_id: str) -> dict[str, Any]:
         profile_id = str(profile_id or "").strip().lower()
@@ -616,13 +717,16 @@ class FitnessBridgeClient:
             except asyncio.CancelledError:
                 pass
         self._task = None
+        self._ws = None
         self._remove_state_listener()
+        self._invalidate_profiles()
 
     async def _run(self) -> None:
         delay = 1.0
         session = async_get_clientsession(self.hass)
         while not self._stop.is_set():
             poll = None
+            jobs = set()
             try:
                 async with session.ws_connect(
                     self.url,
@@ -631,7 +735,7 @@ class FitnessBridgeClient:
                     autoclose=True,
                 ) as ws:
                     self._ws = ws
-                    capabilities = ["states", "services", "events", "runtime_catalog", "cast_launch", "media_source", "integration_read", "bluetooth_proxy"]
+                    capabilities = ["states", "services", "events", "runtime_catalog", "cast_launch", "media_source", "integration_read", "bluetooth_proxy", "profile_events"]
                     # Advertise the implemented transport operation even if HA
                     # is still starting integrations. The live catalog below
                     # gates readiness and can recover without reconnecting.
@@ -643,7 +747,7 @@ class FitnessBridgeClient:
                         {
                             "type": "bridge/hello",
                             "protocol": PROTOCOL_VERSION,
-                            "instance_id": str(getattr(self.hass, "instance_id", "") or "home-assistant"),
+                            "instance_id": self.instance_id or str(getattr(self.hass, "instance_id", "") or "home-assistant"),
                             "capabilities": capabilities,
                             "service_domains": sorted(self.allowed_service_domains),
                             "token": self.token,
@@ -653,20 +757,18 @@ class FitnessBridgeClient:
                     if hello.type != WSMsgType.TEXT:
                         raise RuntimeError("Fitness bridge handshake failed")
                     payload = hello.json()
-                    if payload.get("type") != "bridge/hello/ok":
+                    if (not isinstance(payload, dict) or payload.get("type") != "bridge/hello/ok"
+                            or type(payload.get("protocol")) is not int or payload["protocol"] != PROTOCOL_VERSION):
                         raise RuntimeError("Fitness bridge rejected the connection")
+                    self._accept_identity(payload)
                     delay = 1.0
                     _LOGGER.info("Connected to standalone Fitness server")
                     # Every bridge session starts with an empty mirror generation.
                     # Fitness will republish the authoritative active profiles; this
                     # prevents a profile deleted while disconnected from reappearing
                     # from stale HA-side memory after reconnect.
-                    self.profile_snapshot_received = False
-                    self.control_profiles = {}
-                    self._mirror_entities.clear()
+                    self._invalidate_profiles()
                     self._fitness_playback.clear()
-                    self._mirror_profile_entities.clear()
-                    self._notify_mirror_listeners()
                     poll = asyncio.create_task(self._poll_profiles(ws)) if payload.get("profile_controls") else None
                     async for message in ws:
                         if message.type == WSMsgType.TEXT:
@@ -678,25 +780,34 @@ class FitnessBridgeClient:
                                 future=self._requests.get(request.get("id"))
                                 if future and not future.done():
                                     future.set_result(request)
+                            if isinstance(request, dict) and request.get("type") == "fitness/profiles/changed":
+                                if (payload.get("profile_events") and request.get("server_id") == self.server_id
+                                        and request.get("connection_id") == self.connection_id):
+                                    self._invalidate_profiles()
+                                    self._profile_refresh.set()
                             if isinstance(request, dict) and request.get("type") == "bridge/request" and not payload.get("personal"):
-                                self.hass.async_create_task(self._handle_request(request))
+                                task = self.hass.async_create_task(self._handle_request(request, ws=ws))
+                                jobs.add(task)
+                                task.add_done_callback(jobs.discard)
                         elif message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}:
                             break
             except asyncio.CancelledError:
                 raise
-            except (ClientError, OSError, RuntimeError, asyncio.TimeoutError) as err:
+            except (ClientError, OSError, RuntimeError, ValueError, asyncio.TimeoutError) as err:
                 if not self._stop.is_set():
                     _LOGGER.debug("Fitness server bridge disconnected: %s", err)
             finally:
-                self.profile_snapshot_received = False
                 self._ws = None
+                for job in jobs:
+                    job.cancel()
+                await asyncio.gather(*jobs, return_exceptions=True)
                 if poll is not None:
                     poll.cancel()
                     await asyncio.gather(poll,return_exceptions=True)
                 for future in self._requests.values():
                     if not future.done():
                         future.cancel()
-                self.control_profiles={}
+                self._invalidate_profiles()
                 for session_id in tuple(self._bluetooth_clients):
                     await self._bluetooth_disconnect(session_id)
                 self._remove_state_listener()
@@ -709,8 +820,10 @@ class FitnessBridgeClient:
                 pass
             delay = min(delay * 2.0, 30.0)
 
-    async def _send_json(self, payload: dict[str, Any]) -> None:
-        ws = self._ws
+    async def _send_json(self, payload: dict[str, Any], *, ws=None) -> None:
+        ws = self._ws if ws is None else ws
+        if ws is not self._ws:
+            return
         if ws is None or ws.closed:
             return
         async with self._send_lock:
@@ -719,12 +832,15 @@ class FitnessBridgeClient:
     async def _fitness_request(self, kind, **fields):
         if not self.connected:
             raise RuntimeError("Fitness disconnected")
+        ws = self._ws
         key=uuid.uuid4().hex
         future=asyncio.get_running_loop().create_future()
         self._requests[key]=future
         try:
-            await self._ws.send_json({"type":kind,"id":key,**fields})
+            await ws.send_json({"type":kind,"id":key,**fields})
             reply=await asyncio.wait_for(future,60)
+            if self._ws is not ws:
+                raise RuntimeError("Fitness connection changed")
             if reply.get("error"):
                 raise RuntimeError(reply["error"])
             return reply["result"]
@@ -732,49 +848,49 @@ class FitnessBridgeClient:
             self._requests.pop(key,None)
 
     async def _poll_profiles(self, ws):
-        personal_profiles=set()
         while self._ws is ws and not ws.closed:
+            self._profile_refresh.clear()
+            generation = self._profile_generation
             try:
-                profiles=(await self._fitness_request("fitness/profiles",mirror=self.entity_mirror_enabled))["profiles"]
-                if self.entity_mirror_enabled:
-                    ids={pid for pid,row in profiles.items() if "entities" in row}
-                    for pid in personal_profiles-ids:
-                        self._clear_mirror(pid)
-                    for pid in ids:
-                        self._publish_mirror(pid,profiles[pid]["entities"],replace=True)
-                    personal_profiles=ids
-                self.profile_snapshot_received=True
-                self.control_profiles={pid:row["name"] for pid,row in profiles.items() if row.get("controls")}
-                self._notify_mirror_listeners()
+                result = await self._fitness_request("fitness/profiles", mirror=self.entity_mirror_enabled)
+                if self._ws is not ws:
+                    return
+                if generation != self._profile_generation:
+                    continue
+                self._apply_profiles(result)
             except (TimeoutError,KeyError,ValueError,RuntimeError,ClientError):
-                self.profile_snapshot_received=False
-                self.control_profiles={}
-                for pid in personal_profiles:
-                    self._clear_mirror(pid)
-                personal_profiles.clear()
-                self._notify_mirror_listeners()
-            await asyncio.sleep(10)
+                self._invalidate_profiles()
+            try:
+                await asyncio.wait_for(self._profile_refresh.wait(), 10)
+            except TimeoutError:
+                pass
 
-    async def _handle_request(self, request: dict[str, Any]) -> None:
+    async def _handle_request(self, request: dict[str, Any], *, ws=None) -> None:
+        if ws is not None and ws is not self._ws:
+            return
         request_id = str(request.get("id") or "")
         operation = str(request.get("operation") or "")
         try:
+            if operation in {"entities/publish", "entities/clear"} and self.server_id and request.get("server_id") != self.server_id:
+                raise ValueError("Fitness entity publication belongs to another server")
             if operation.startswith("bluetooth/proxy/"):
                 result = await self._bluetooth_request(operation, request)
             elif operation == "state/get":
                 entity_id = str(request.get("entity_id") or "").strip()
-                result = _state_payload(self.hass.states.get(entity_id))
+                result = _exported_state_payload(self.hass, self.hass.states.get(entity_id))
             elif operation == "state/list":
                 domain = str(request.get("domain") or "").strip().lower()
                 states = self.hass.states.async_all()
                 if domain:
                     states = [state for state in states if state.entity_id.split(".", 1)[0] == domain]
-                result = [_state_payload(state) for state in states[:10_000]]
+                result = [row for state in states[:10_000]
+                          if (row := _exported_state_payload(self.hass, state)) is not None]
             elif operation == "state/subscribe":
                 entity_ids = {
                     str(value).strip()
                     for value in (request.get("entity_ids") or [])
                     if isinstance(value, str) and "." in value
+                    and not _fitness_owned_entity(self.hass, value.strip())
                 }
                 self._subscriptions = set(list(entity_ids)[:4096])
                 self._ensure_state_listener()
@@ -818,15 +934,28 @@ class FitnessBridgeClient:
                 _cast_registry_entry(self.hass, entity_id)
                 result = await _async_stop_dashcast(self.hass, entity_id)
             elif operation == "entities/publish":
-                result = self._publish_mirror(
-                    str(request.get("profile_id") or ""),
-                    request.get("entities"),
-                    replace=bool(request.get("replace", True)),
-                )
+                if self.server_id:
+                    # A queued push may predate a permission change. Modern
+                    # peers supply complete, freshly authorized snapshots;
+                    # never restore withdrawn health data from a late push.
+                    if not self.entity_mirror_enabled:
+                        raise PermissionError("Fitness entity mirroring is disabled")
+                    pid = str(request.get("profile_id") or "")
+                    if not _MIRROR_PROFILE_RE.fullmatch(pid):
+                        raise ValueError("invalid mirror profile id")
+                    self._profile_refresh.set()
+                    result = {"profile_id": pid, "published": 0, "refresh_requested": True}
+                else:
+                    result = self._publish_mirror(
+                        str(request.get("profile_id") or ""), request.get("entities"),
+                        replace=bool(request.get("replace", True)))
             elif operation == "entities/clear":
                 if not self.entity_mirror_enabled:
                     raise PermissionError("Fitness entity mirroring is disabled")
                 result = self._clear_mirror(str(request.get("profile_id") or ""))
+                if self.server_id:
+                    self._profile_generation += 1
+                    self._profile_refresh.set()
             elif operation == "service/call":
                 domain = str(request.get("domain") or "").strip().lower()
                 service = str(request.get("service") or "").strip()
@@ -859,7 +988,7 @@ class FitnessBridgeClient:
                 "success": False,
                 "error": str(err)[:1024],
             }
-        await self._send_json(response)
+        await self._send_json(response, ws=ws)
 
     async def _music_sources(self):
         from homeassistant.components import media_source
@@ -929,7 +1058,7 @@ class FitnessBridgeClient:
         @callback
         def state_changed(event) -> None:
             entity_id = str(event.data.get("entity_id") or "")
-            if entity_id not in self._subscriptions:
+            if entity_id not in self._subscriptions or _fitness_owned_entity(self.hass, entity_id):
                 return
             state = event.data.get("new_state")
             self.hass.async_create_task(

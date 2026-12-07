@@ -22,7 +22,12 @@
       }
     },
     "error": {
-      "invalid_config": "Ελέγξτε το URL της γέφυρας, το token και τα domains υπηρεσιών."
+      "invalid_config": "Ελέγξτε το URL της γέφυρας, το token και τα domains υπηρεσιών.",
+      "cannot_connect": "Δεν ήταν δυνατή η σύνδεση στο Fitness. Έλεγξε τη διεύθυνση και δοκίμασε ξανά."
+    },
+    "abort": {
+      "already_configured": "Αυτή η σύνδεση Fitness έχει ήδη προστεθεί.",
+      "cannot_connect": "Δεν ήταν δυνατή η σύνδεση στο Fitness. Έλεγξε τη διεύθυνση και δοκίμασε ξανά."
     }
   },
   "options": {

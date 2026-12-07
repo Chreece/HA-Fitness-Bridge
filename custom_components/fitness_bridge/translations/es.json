@@ -22,7 +22,12 @@
       }
     },
     "error": {
-      "invalid_config": "Comprueba la URL del puente, el token y los dominios de servicio."
+      "invalid_config": "Comprueba la URL del puente, el token y los dominios de servicio.",
+      "cannot_connect": "Could not reach Fitness. Check its address and try again."
+    },
+    "abort": {
+      "already_configured": "This Fitness connection is already configured.",
+      "cannot_connect": "Could not reach Fitness. Check its address and try again."
     }
   },
   "options": {

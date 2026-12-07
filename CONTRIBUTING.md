@@ -20,6 +20,10 @@ Unsupported protocol combinations should fail closed rather than guessing behavi
 
 ## Pull requests
 
+GitHub Actions are manual-only. Pushes, pull requests, metadata changes and merges
+must not start workflows. Dispatch a finished validation only when explicitly
+requested; document the local and host checks actually completed.
+
 Please keep pull requests focused. For behavioral changes, include or update validation coverage where possible and describe:
 
 - the Home Assistant lifecycle affected;
@@ -38,5 +42,17 @@ At minimum, verify Python syntax for the integration and build the deterministic
 python -m compileall custom_components/fitness_bridge
 python tools/build_ha_bridge.py --output /tmp/HA-Fitness-Bridge.zip
 ```
+
+The focused registry, lifecycle and flow tests use real Home Assistant Core
+`2026.12.0` with Python `3.14`. Install `pytest`, `pytest-asyncio`, Home Assistant,
+`aiousbwatcher==1.1.2`, `serialx==1.15.1` and `aiohasupervisor==0.11.0`, then run
+the files listed in the manual validation workflow. The tests do not start a
+user's HA configuration or connect to physical devices.
+
+`tests/test_fitness_wire.py` is an additional manual integration check against a
+sibling Fitness source checkout. Its header records the exact invocation and
+the dependency distinction between HA Core's environment and Fitness's pinned
+server environment. It uses real HTTP/WebSocket messages and production clients
+and handlers, with unrelated image generation and mDNS startup omitted.
 
 Before a release, also test against a real Home Assistant installation and a compatible Fitness Server.
