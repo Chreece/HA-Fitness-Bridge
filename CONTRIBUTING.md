@@ -68,6 +68,17 @@ and HA API readiness; live pairing and authorized profile entities still require
 acceptance in the user's configuration. Conservative unsupported mount/HTTP
 configurations fail before component replacement.
 
+Compose association is verified against the resolved project, service, image
+reference and actual writable `/config` bind. Legacy `config_files` label text
+does not have to equal the supplied filename: relative paths, symlink aliases,
+override lists and stale file labels are not authoritative container identity.
+If the base file alone does not describe the live bind, recorded overrides are
+read only when their file list includes the supplied file; the resolved result
+must still match the running service. Missing or divergent ownership fails with
+selected path/project/service diagnostics before component mutation. The actual
+configuration bind and component write paths still reject symlinks, and the
+host/container inode and configuration hash must agree before installation.
+
 Run `python -m unittest discover -s tests -p test_local_installer.py` for its
 failure scenarios. The real Core YAML/HTTP-loader case uses the current Python
 when Home Assistant is installed, or the interpreter named by `HA_CORE_PYTHON`.

@@ -30,10 +30,17 @@ class FakeDocker:
                        "com.docker.compose.project": "homeassistant", "com.docker.compose.service": "homeassistant"}},
             "State": {"Running": True, "Restarting": False},
             "Mounts": [{"Source": str(config), "Destination": "/config", "Type": "bind", "RW": True}]}]
+        self.model = {"name": "homeassistant", "services": {"homeassistant": {
+            "image": "ghcr.io/home-assistant/home-assistant:stable",
+            "volumes": [{"type": "bind", "source": str(config), "target": "/config"}]}}}
+        self.override_model = None
 
     def run(self, args, *, data=None, timeout=30):
         self.calls.append(args)
         if args[0] == "compose":
+            if "config" in args:
+                assert args[-3:] == ["config", "--format", "json"]
+                return json.dumps(self.override_model if args.count("-f") > 1 and self.override_model else self.model)
             return "\n".join(row["Id"] for row in self.rows)
         if args[0] == "inspect":
             return json.dumps([row for row in self.rows if row["Id"] in args[1:]])
@@ -131,6 +138,75 @@ class InstallerTests(unittest.TestCase):
             helper.deploy(self.options, docker)
         self.assertFalse(docker.restarts)
         self.assertEqual((self.target / "__init__.py").read_text(), "VERSION = 'old'\n")
+
+    def test_path_labels_are_metadata_and_exact_live_service_is_verified(self):
+        alias = self.root / "compose-alias.yml"
+        alias.symlink_to(self.compose)
+        labels = [str(alias), "docker-compose.yml", str(self.compose) + ",compose.override.yml",
+                  "/old/path/no-longer-present/docker-compose.yml", ""]
+        for recorded in labels:
+            with self.subTest(recorded=recorded):
+                docker = FakeDocker(self.compose, self.config)
+                docker.rows[0]["Config"]["Labels"]["com.docker.compose.project.config_files"] = recorded
+                row, config = helper.discover(docker, alias)
+                self.assertEqual(row["Id"], "a" * 64)
+                self.assertEqual(config, self.config)
+                self.assertTrue(any("config" in call for call in docker.calls))
+                self.assertFalse(docker.restarts)
+
+    def test_recorded_overrides_must_include_supplied_file_and_match_live_bind(self):
+        override = self.root / "compose.override.yml"
+        override.write_text("services: {}\n")
+        alias = self.root / "compose-alias.yml"
+        alias.symlink_to(self.compose)
+        docker = FakeDocker(self.compose, self.config)
+        docker.override_model = copy.deepcopy(docker.model)
+        docker.model["services"]["homeassistant"]["volumes"][0]["source"] = str(self.root / "unused-base-bind")
+        docker.rows[0]["Config"]["Labels"].update({
+            "com.docker.compose.project.config_files": "./compose-alias.yml,./compose.override.yml",
+            "com.docker.compose.project.working_dir": str(self.root)})
+        run = helper.deploy(self.options, docker)
+        self.assertEqual(json.loads((run / "status.json").read_text())["phase"], "succeeded")
+        self.assertEqual(len(docker.restarts), 1)
+        self.assertTrue(any(call.count("-f") == 2 and "config" in call for call in docker.calls))
+
+    def test_unrelated_or_divergent_recorded_models_fail_before_mutation(self):
+        unrelated = self.root / "unrelated.yml"
+        unrelated.write_text("services: {}\n")
+        override = self.root / "compose.override.yml"
+        override.write_text("services: {}\n")
+        for include_requested in (False, True):
+            with self.subTest(include_requested=include_requested):
+                docker = FakeDocker(self.compose, self.config)
+                docker.model["services"]["homeassistant"]["volumes"][0]["source"] = str(self.root / "wrong-bind")
+                docker.override_model = copy.deepcopy(docker.model)
+                first = self.compose if include_requested else unrelated
+                docker.rows[0]["Config"]["Labels"]["com.docker.compose.project.config_files"] = str(first) + "," + str(override)
+                with self.assertRaisesRegex(helper.DeployError, "rendered HA /config source differs"):
+                    helper.deploy(self.options, docker)
+                self.assertEqual(any(call.count("-f") == 2 for call in docker.calls), include_requested)
+                self.assertFalse(docker.restarts)
+                self.assertFalse(Path(self.options.backup_root).exists())
+                self.assertEqual((self.target / "__init__.py").read_text(), "VERSION = 'old'\n")
+
+    def test_wrong_project_service_or_image_fails_before_mutation(self):
+        cases = [("project", "wrong-project", "rendered project differs"),
+                 ("service", "other-service", "service is absent"),
+                 ("image", "ghcr.io/home-assistant/home-assistant:old", "image differs")]
+        for key, value, message in cases:
+            with self.subTest(key=key):
+                docker = FakeDocker(self.compose, self.config)
+                if key == "image":
+                    docker.rows[0]["Config"]["Image"] = value
+                else:
+                    docker.rows[0]["Config"]["Labels"]["com.docker.compose." + key] = value
+                with self.assertRaisesRegex(helper.DeployError, message) as error:
+                    helper.deploy(self.options, docker)
+                self.assertIn("supplied_file", str(error.exception))
+                self.assertIn("recorded_files", str(error.exception))
+                self.assertFalse(docker.restarts)
+                self.assertFalse(Path(self.options.backup_root).exists())
+                self.assertEqual((self.target / "__init__.py").read_text(), "VERSION = 'old'\n")
 
     def test_symlink_component_fails_before_mutation(self):
         original = self.target.with_name("existing")

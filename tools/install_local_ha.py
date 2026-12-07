@@ -191,10 +191,99 @@ class Docker:
         return result.stdout.decode("utf-8")
 
 
-def discover(docker, compose):
-    compose = no_symlinks(compose)
-    if not compose.is_file() or "," in str(compose):
+def compose_file(value, *, directory=None):
+    """Resolve read-only Compose metadata, never a component write target."""
+    path = Path(value)
+    if not path.is_absolute():
+        if directory is None or not Path(directory).is_absolute():
+            raise DeployError("A relative Compose label needs an absolute project working directory")
+        path = Path(directory) / path
+    if not path.is_file() or "," in str(path):
         raise DeployError("Compose file must be a regular, unambiguous path")
+    # Compose files can have legitimate symlink aliases. The actual /config
+    # write path and component retain their separate no-symlink checks.
+    return path
+
+
+def compose_model(docker, arguments):
+    model = json.loads(docker.run(["compose", *arguments, "config", "--format", "json"]))
+    if not isinstance(model, dict) or not isinstance(model.get("services"), dict) or not model.get("name"):
+        raise DeployError("Compose did not return a named project with services")
+    return model
+
+
+def association_issue(model, container, config_path):
+    config = container["Config"]
+    labels = config["Labels"]
+    if model["name"] != labels["com.docker.compose.project"]:
+        return "rendered project differs from the running container's project"
+    service = model["services"].get(labels["com.docker.compose.service"])
+    if not isinstance(service, dict):
+        return "running HA service is absent from the rendered Compose project"
+    if service.get("image") != config.get("Image"):
+        return "rendered HA image differs from the running container's image reference"
+    if service.get("container_name") and service["container_name"] != container.get("Name", "").lstrip("/"):
+        return "rendered HA container name differs from the running container"
+    mounts = [row for row in service.get("volumes", [])
+              if isinstance(row, dict) and str(row.get("target", "")).rstrip("/") == "/config"]
+    if len(mounts) != 1 or mounts[0].get("type") != "bind" or mounts[0].get("read_only") is True:
+        return "rendered HA /config is not exactly one writable bind mount"
+    source = mounts[0].get("source")
+    if not isinstance(source, str) or not Path(source).is_absolute():
+        return "rendered HA /config source is not an absolute local path"
+    try:
+        matches = Path(source).is_dir() and os.path.samefile(source, config_path)
+    except OSError:
+        matches = False
+    if not matches:
+        return "rendered HA /config source differs from the running container's bind"
+    return None
+
+
+def verify_compose_association(docker, compose, container, config_path):
+    """Bind the requested model to the inspected service, not a legacy label string."""
+    labels = container["Config"]["Labels"]
+    model = compose_model(docker, ["-f", str(compose)])
+    issue = association_issue(model, container, config_path)
+    if issue is None:
+        return
+    # A config_files label is often a comma-separated base/override list, an old
+    # filename, or a path alias. It is not authoritative. Only use its additional
+    # read-only files when the supplied file belongs to that exact list and the
+    # resolved base project already agrees with the inspected container.
+    if model["name"] == labels["com.docker.compose.project"]:
+        recorded = str(labels.get("com.docker.compose.project.config_files") or "")
+        directory = labels.get("com.docker.compose.project.working_dir")
+        try:
+            files = [compose_file(value, directory=directory) for value in recorded.split(",") if value]
+            if (files and any(os.path.samefile(path, compose) for path in files)
+                    and not (len(files) == 1 and os.path.samefile(files[0], compose))):
+                arguments = ["--project-name", labels["com.docker.compose.project"]]
+                if directory:
+                    working_dir = Path(directory)
+                    if not working_dir.is_absolute() or not working_dir.is_dir():
+                        raise DeployError("Recorded Compose project working directory is unavailable")
+                    arguments += ["--project-directory", str(working_dir)]
+                for path in files:
+                    arguments += ["-f", str(path)]
+                issue = association_issue(compose_model(docker, arguments), container, config_path)
+                if issue is None:
+                    log("Verified HA service and /config using its recorded Compose override files")
+                    return
+        except (DeployError, OSError, ValueError) as error:
+            reason = str(error) if isinstance(error, DeployError) else type(error).__name__
+            issue += "; recorded Compose files could not be resolved (" + reason + ")"
+    # Include only selected path/ownership metadata, never compose output,
+    # environment variables, configuration contents or Docker inspect dumps.
+    details = {"supplied_file": str(compose),
+               "recorded_files": str(labels.get("com.docker.compose.project.config_files") or "")[:1024],
+               "project": str(labels.get("com.docker.compose.project") or "")[:128],
+               "service": str(labels.get("com.docker.compose.service") or "")[:128]}
+    raise DeployError("HA Compose association failed: " + issue + "; " + json.dumps(details))
+
+
+def discover(docker, compose):
+    compose = compose_file(compose)
     ids = docker.run(["compose", "-f", str(compose), "ps", "--status", "running", "-q"]).split()
     if not ids or any(not re.fullmatch(r"[a-f0-9]{12,64}", ident) for ident in ids):
         raise DeployError("Compose did not identify running containers")
@@ -209,10 +298,10 @@ def discover(docker, compose):
         if repository not in OFFICIAL_IMAGES or state.get("Running") is not True:
             continue
         labels = config.get("Labels") or {}
-        if labels.get("com.docker.compose.project.config_files") != str(compose):
-            raise DeployError("HA container is not associated with exactly the supplied Compose file")
         if not labels.get("com.docker.compose.project") or not labels.get("com.docker.compose.service"):
             raise DeployError("HA container lacks Compose ownership labels")
+        if str(labels.get("com.docker.compose.oneoff", "")).lower() == "true":
+            raise DeployError("A one-off Compose container is not the HA service")
         candidates.append(row)
     if len(candidates) != 1:
         raise DeployError("Expected exactly one running official Home Assistant container")
@@ -228,6 +317,7 @@ def discover(docker, compose):
     config_path = no_symlinks(configs[0].get("Source", ""))
     if not config_path.is_dir():
         raise DeployError("HA bind source is not an accessible local directory")
+    verify_compose_association(docker, compose, container, config_path)
     return container, config_path
 
 
