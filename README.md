@@ -78,16 +78,58 @@ Plain `ws://` is accepted only for loopback/private/link-local or `.local` desti
 
 The Home Assistant service-domain list is configurable but may not delegate the `fitness` or `fitness_bridge` domains. Fitness Server applies its own allow-list again, so the Home Assistant-side option cannot broaden server authority.
 
+### Multiple servers, accounts and Home Assistant installations
+
+Add an integration entry for each **independent bridge credential**. One Home
+Assistant can connect to several Fitness servers and several accounts on the
+same server. A Fitness server can keep connections to several Home Assistant
+installations. Adding a connection does not replace another connection merely
+because its server URL matches.
+
+For a shared installation, an administrator pairs from **Fitness admin → Home
+Assistant**. Personal-bridge permissions are inside that same section. All
+authorized profiles appear automatically, subject to the administrator's access
+policy and each profile owner's publication preferences.
+
+For a personal installation, an administrator first permits personal connections
+for that account. The user then opens **Settings → Home Assistant**, adds a named
+connection and enters its displayed WebSocket URL and one-time bridge key in a
+new HA-Fitness Bridge entry. Enable metrics and/or workout controls for that
+specific connection; both start disabled. Add another named connection for
+another HA installation. The personal key is separate from Home Assistant's own
+access tokens.
+
+Each authorized Fitness profile receives one **Fitness · user name** device on
+that HA, containing its available metrics and permitted workout controls.
+Shared and personal routes to the same Fitness profile share that device.
+Profiles from different Fitness servers remain separate even when their names
+or profile IDs match. Devices use the server's persistent identity, so changing
+a server address does not create another device.
+
+Removing a route leaves another authorized route to the same device working.
+The device ID, room and custom entity IDs/names survive a route handover and
+restart. Revoking the final permission clears current health values and disables
+controls; HA may retain the unavailable registry entities and its own historical
+recordings. Historical HA data is not deleted by permission changes.
+
+Multiple shared HA installations can receive permitted Fitness data at once.
+Fitness sends lights, audio and other smart-home commands only to its explicitly
+selected shared connection. Each host keeps its own entity selections and
+routing settings. An offline selected host does not silently redirect commands
+to another installation.
+
 ## Home Assistant lifecycle contract
 
 The integration follows current config-entry patterns:
 
 - `ConfigEntry.runtime_data` owns the live bridge client;
-- `Platform.SENSOR` is used for platform forwarding;
-- setup starts the reconnecting client and forwards the sensor platform;
-- unload first unloads the platform, then stops the bridge client;
+- `Platform.SENSOR` and `Platform.BUTTON` are forwarded before the reconnecting client starts;
+- setup failure or cancellation unloads partial platforms and removes their subscriptions;
+- unload first unloads the platforms, then stops the bridge client and hands any shared profile device to a surviving authorized route;
 - options reload the entry through its update listener;
-- mirrored sensors read only from `entry.runtime_data`;
+- a publication coordinator combines only currently authorized routes to each server/profile;
+- permission events invalidate cached values before requesting a fresh complete snapshot;
+- responses from an old socket or an earlier permission generation cannot restore withdrawn values;
 - diagnostics remain bounded and redact secrets.
 
 Translations are included for the languages currently supported by the bridge.
@@ -97,6 +139,19 @@ Translations are included for the languages currently supported by the bridge.
 Bridge protocol compatibility is independent from repository version numbers. Breaking protocol changes must increment the protocol version and document the minimum compatible Fitness Server and HA-Fitness Bridge releases.
 
 A newer bridge should fail closed when connected to an unsupported server protocol rather than silently widening permissions or guessing behavior.
+
+Version `0.32.0a1` uses additive protocol-1 identity, validation-only and profile
+event fields with the matching Fitness many-connection update. Older protocol-1
+servers retain their legacy push/poll behavior and per-entry fallback identity;
+they do not provide the new cross-route device identity guarantees. Existing
+version-1 HA config entries migrate without discarding credentials or options.
+
+Modern pushed metric frames are refresh hints. The integration obtains health
+values from a freshly authorized complete profile snapshot, so a delayed push
+cannot restore a revoked measurement. Server and credential identities are
+pinned after authentication. Generic HA state forwarding excludes bridge-owned
+mirrors, including renamed entities, so another Fitness server cannot read them
+through the shared HA connection.
 
 ## Development and releases
 

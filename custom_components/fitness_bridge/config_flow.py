@@ -1,6 +1,10 @@
 """Config flow for Fitness Server Bridge."""
 from __future__ import annotations
 
+import secrets
+import uuid
+
+from aiohttp import ClientError
 from homeassistant import config_entries
 import voluptuous as vol
 
@@ -15,6 +19,7 @@ from .const import (
     DOMAIN,
 )
 from .validation import normalize_bridge_token, normalize_service_domains, normalize_ws_url
+from .connection import connection_unique_id, validate_connection
 
 
 def _validated_input(user_input: dict) -> dict:
@@ -41,8 +46,9 @@ class FitnessBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_menu(step_id="user", menu_options=["pair", "manual"])
 
     async def async_step_pair(self, user_input=None):
-        await self.async_set_unique_id("fitness_pairing")
-        self._abort_if_unique_id_configured()
+        # A ready-to-pair entry is an independent empty connection. It must not
+        # prevent adding another server or another account on the same server.
+        await self.async_set_unique_id("pending:" + uuid.uuid4().hex)
         return self.async_create_entry(title="Fitness Bridge · ready to connect", data={
             CONF_SERVER_WS_URL: "", CONF_BRIDGE_TOKEN: "",
             CONF_ALLOWED_SERVICE_DOMAINS: list(DEFAULT_ALLOWED_SERVICE_DOMAINS),
@@ -57,9 +63,22 @@ class FitnessBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except vol.Invalid:
                 errors["base"] = "invalid_config"
             else:
-                await self.async_set_unique_id(data[CONF_SERVER_WS_URL].lower())
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(title="Fitness Server", data=data)
+                # Catch a duplicate before validation, including older servers
+                # whose handshake cannot yet validate without claiming a slot.
+                if any(entry.data.get(CONF_SERVER_WS_URL) == data[CONF_SERVER_WS_URL]
+                       and secrets.compare_digest(str(entry.data.get(CONF_BRIDGE_TOKEN) or ""), data[CONF_BRIDGE_TOKEN])
+                       for entry in self._async_current_entries()):
+                    return self.async_abort(reason="already_configured")
+                try:
+                    data = await validate_connection(self.hass, data)
+                except (ClientError, OSError, TimeoutError):
+                    errors["base"] = "cannot_connect"
+                except (ValueError, KeyError, TypeError):
+                    errors["base"] = "invalid_config"
+                else:
+                    await self.async_set_unique_id(connection_unique_id(data))
+                    self._abort_if_unique_id_configured()
+                    return self.async_create_entry(title="Fitness Server", data=data)
         schema = vol.Schema(
             {
                 vol.Required(CONF_SERVER_WS_URL, default=DEFAULT_SERVER_WS_URL): str,
@@ -73,6 +92,19 @@ class FitnessBridgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
         )
         return self.async_show_form(step_id="manual", data_schema=schema, errors=errors)
+
+    async def async_step_import(self, user_input):
+        """An HA administrator authorized a new OAuth bridge connection."""
+        try:
+            data = await validate_connection(self.hass, _validated_input(user_input))
+            for key in ("server_id", "connection_id"):
+                if user_input.get(key) and user_input[key] != data.get(key):
+                    raise ValueError("Pairing identity changed")
+        except (ClientError, OSError, TimeoutError, ValueError, KeyError, TypeError):
+            return self.async_abort(reason="cannot_connect")
+        await self.async_set_unique_id(connection_unique_id(data))
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(title="Fitness Server", data=data)
 
     @staticmethod
     def async_get_options_flow(config_entry):

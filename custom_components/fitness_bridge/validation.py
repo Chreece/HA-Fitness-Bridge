@@ -6,6 +6,15 @@ import re
 from urllib.parse import urlsplit
 
 _DOMAIN_RE = re.compile(r"^[a-z0-9_]+$")
+_IDENTITY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+
+def bridge_identity(value, *, optional=False) -> str:
+    if optional and value in (None, ""):
+        return ""
+    if not isinstance(value, str) or not _IDENTITY_RE.fullmatch(value):
+        raise ValueError("Invalid authenticated Fitness identity")
+    return value
 
 
 def normalize_ws_url(value: str) -> str:

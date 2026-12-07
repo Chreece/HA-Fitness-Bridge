@@ -22,7 +22,12 @@
       }
     },
     "error": {
-      "invalid_config": "Prüfe Bridge-URL, Token und Dienstdomänen."
+      "invalid_config": "Prüfe Bridge-URL, Token und Dienstdomänen.",
+      "cannot_connect": "Fitness ist nicht erreichbar. Adresse prüfen und erneut versuchen."
+    },
+    "abort": {
+      "already_configured": "Diese Fitness-Verbindung ist bereits eingerichtet.",
+      "cannot_connect": "Fitness ist nicht erreichbar. Adresse prüfen und erneut versuchen."
     }
   },
   "options": {

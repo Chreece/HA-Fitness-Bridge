@@ -15,6 +15,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import DOMAIN, CONF_SERVER_WS_URL, CONF_BRIDGE_TOKEN, DEFAULT_ALLOWED_SERVICE_DOMAINS, CONF_ALLOWED_SERVICE_DOMAINS
 from .validation import normalize_ws_url, normalize_bridge_token
+from .connection import connection_unique_id, validate_connection
 
 
 class PairingPage(HomeAssistantView):
@@ -60,15 +61,6 @@ async def pair(hass, connection, msg):
     ticket = msg["ticket"]
     if not 32 <= len(ticket) <= 128:
         raise ValueError("Invalid pairing ticket")
-    entries = hass.config_entries.async_entries(DOMAIN)
-    candidates = [e for e in entries if e.data.get(CONF_SERVER_WS_URL) == ws_url]
-    if not candidates:
-        candidates = [e for e in entries if not e.data.get(CONF_SERVER_WS_URL)]
-    if not candidates and len(entries) == 1:
-        candidates = entries
-    if len(candidates) != 1:
-        raise ValueError("Add one Fitness Server Bridge integration using Connect from Fitness, then try again")
-    entry = candidates[0]
     session = async_get_clientsession(hass)
     async with session.post(origin + "/fitness-auth/ha/redeem", json={"ticket": ticket},
                             timeout=ClientTimeout(total=20), allow_redirects=False) as response:
@@ -83,12 +75,34 @@ async def pair(hass, connection, msg):
     token = normalize_bridge_token(result.get("bridge_token", ""), url=ws_url)
     if not token:
         raise ValueError("Fitness did not issue a bridge credential")
-    # Only a Fitness-issued bridge credential is persisted. HA OAuth is browser-only.
-    hass.config_entries.async_update_entry(entry, title="Fitness Server", data={**entry.data,
+    data = {
         CONF_SERVER_WS_URL: ws_url, CONF_BRIDGE_TOKEN: token,
-        CONF_ALLOWED_SERVICE_DOMAINS: entry.data.get(CONF_ALLOWED_SERVICE_DOMAINS, list(DEFAULT_ALLOWED_SERVICE_DOMAINS)),
-    })
-    connection.send_result(msg["id"], {"paired": True})
+        CONF_ALLOWED_SERVICE_DOMAINS: list(DEFAULT_ALLOWED_SERVICE_DOMAINS),
+    }
+    data = await validate_connection(hass, data)
+    for key in ("server_id", "connection_id"):
+        if result.get(key) and result[key] != data.get(key):
+            raise ValueError("Fitness pairing identity changed")
+    unique_id = connection_unique_id(data)
+    entries = hass.config_entries.async_entries(DOMAIN)
+    exact = [entry for entry in entries if entry.unique_id == unique_id]
+    pending = sorted((entry for entry in entries if not entry.data.get(CONF_SERVER_WS_URL)),
+                     key=lambda entry: entry.entry_id)
+    # Never choose an existing connection merely because its URL matches, or
+    # because it happens to be the only configured Fitness integration.
+    entry = exact[0] if exact else pending[0] if pending else None
+    if entry is not None:
+        hass.config_entries.async_update_entry(entry, title="Fitness Server", unique_id=unique_id,
+            data={**entry.data, **data,
+                  CONF_ALLOWED_SERVICE_DOMAINS: entry.data.get(CONF_ALLOWED_SERVICE_DOMAINS, list(DEFAULT_ALLOWED_SERVICE_DOMAINS))})
+        entry_id = entry.entry_id
+    else:
+        created = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "import"}, data=data)
+        if created.get("type") != "create_entry":
+            raise ValueError("Home Assistant could not create the new Fitness connection")
+        entry_id = created["result"].entry_id
+    # Only Fitness-issued credentials are persisted; HA OAuth stays in-browser.
+    connection.send_result(msg["id"], {"paired": True, "entry_id": entry_id})
 
 
 def register_pairing(hass):

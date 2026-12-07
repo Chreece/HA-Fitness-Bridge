@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
-from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers import entity_registry as er
-from .const import DOMAIN
+from .publication import publications, profile_device, sensor_identity
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
@@ -12,11 +10,6 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-
-
-def profile_device(entry_id, pid, name):
-    return DeviceInfo(identifiers={(DOMAIN,entry_id+":"+pid)},name=name,
-                      manufacturer="Fitness", via_device=(DOMAIN,entry_id))
 
 
 def _native_value(value: Any) -> str | int | float | None:
@@ -37,27 +30,29 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    client = entry.runtime_data
-    registry = er.async_get(hass)
-    for existing in er.async_entries_for_config_entry(registry,entry.entry_id):
-        if existing.domain=="sensor" and existing.unique_id.startswith("fitness_server:sensor."):
-            registry.async_update_entity(existing.entity_id,new_unique_id=entry.entry_id+":"+existing.unique_id)
-    known: dict[str, FitnessMirrorSensor] = {}
+    pool = publications(hass)
+    known: dict[tuple[str, str], FitnessMirrorSensor] = {}
 
     @callback
     def refresh() -> None:
-        rows = client.mirror_entities()
+        rows = pool.sensors(entry.entry_id)
         new_ids = sorted(set(rows) - set(known))
         if new_ids:
-            entities = [FitnessMirrorSensor(client, entity_id, entry.entry_id) for entity_id in new_ids]
-            for entity in entities:
-                known[entity.remote_entity_id] = entity
+            entities = []
+            for server_id, remote_id in new_ids:
+                row = rows[server_id, remote_id]
+                unique_id = sensor_identity(server_id, row["profile_id"], remote_id)
+                pool.prepare_entity(entry.entry_id, server_id, row["profile_id"], "sensor", unique_id,
+                    [f"{entry.entry_id}:fitness_server:{remote_id}", f"fitness_server:{remote_id}"])
+                entity = FitnessMirrorSensor(pool, server_id, remote_id, row)
+                known[server_id, remote_id] = entity
+                entities.append(entity)
             async_add_entities(entities)
         for entity in tuple(known.values()):
             entity.async_refresh_from_client()
 
-    entry.async_on_unload(client.add_mirror_listener(refresh))
-    refresh()
+    entry.async_on_unload(pool.listen(entry.entry_id, "sensor", refresh))
+    pool.refresh()
 
 
 class FitnessMirrorSensor(SensorEntity):
@@ -66,22 +61,22 @@ class FitnessMirrorSensor(SensorEntity):
     _attr_should_poll = False
     _attr_has_entity_name = False
 
-    def __init__(self, client, remote_entity_id: str, entry_id: str) -> None:
-        self.client = client
+    def __init__(self, pool, server_id: str, remote_entity_id: str, row: dict) -> None:
+        self.pool = pool
+        self.server_id = server_id
         self.remote_entity_id = str(remote_entity_id)
-        row = self._row()
         pid = row["profile_id"]
-        self._attr_device_info = profile_device(entry_id,pid,row["attributes"].get("fitness_profile_name") or pid)
-        self.entity_id = self.remote_entity_id
-        self._attr_unique_id = f"{entry_id}:fitness_server:{self.remote_entity_id}"
+        self._attr_device_info = profile_device(server_id, pid, row["attributes"].get("fitness_profile_name") or pid)
+        self._attr_suggested_object_id = self.remote_entity_id.split(".", 1)[-1]
+        self._attr_unique_id = sensor_identity(server_id, pid, self.remote_entity_id)
 
     def _row(self) -> dict[str, Any] | None:
-        return self.client.mirror_entities().get(self.remote_entity_id)
+        return self.pool.row(self.server_id, self.remote_entity_id)
 
     @property
     def available(self) -> bool:
         row = self._row()
-        return bool(self.client.connected and row is not None and str(row.get("state") or "") != STATE_UNAVAILABLE)
+        return bool(row is not None and str(row.get("state") or "") != STATE_UNAVAILABLE)
 
     @property
     def name(self) -> str:

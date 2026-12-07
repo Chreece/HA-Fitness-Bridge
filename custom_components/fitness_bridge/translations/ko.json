@@ -22,7 +22,12 @@
       }
     },
     "error": {
-      "invalid_config": "브리지 URL, 토큰 및 서비스 도메인을 확인하세요."
+      "invalid_config": "브리지 URL, 토큰 및 서비스 도메인을 확인하세요.",
+      "cannot_connect": "Could not reach Fitness. Check its address and try again."
+    },
+    "abort": {
+      "already_configured": "This Fitness connection is already configured.",
+      "cannot_connect": "Could not reach Fitness. Check its address and try again."
     }
   },
   "options": {
