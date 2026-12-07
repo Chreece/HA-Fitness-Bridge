@@ -36,6 +36,7 @@ jobs:
           tests/test_profile_protocol.py tests/test_profile_devices.py
           tests/test_multi_server_publication.py tests/test_connection_setup.py
           tests/test_entry_setup_failure.py tests/test_state_export_privacy.py
+          tests/test_local_installer.py
       - name: Run browser pairing contract
         run: node tests/test_pairing_browser.cjs
       - name: Validate manifest and HACS metadata

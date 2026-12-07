@@ -56,3 +56,19 @@ server environment. It uses real HTTP/WebSocket messages and production clients
 and handlers, with unrelated image generation and mDNS startup omitted.
 
 Before a release, also test against a real Home Assistant installation and a compatible Fitness Server.
+
+## Local component installation helper
+
+`tools/install_local_ha.py --help` documents the separately pinned, local Docker
+component installer. It accepts a full unprefixed Git archive and exact commit,
+tree and component-tree IDs. It verifies the actual HA configuration bind,
+retains the old component, performs an atomic replacement, restarts the identified
+container and rolls back on failure. Its success covers installed source bytes
+and HA API readiness; live pairing and authorized profile entities still require
+acceptance in the user's configuration. Conservative unsupported mount/HTTP
+configurations fail before component replacement.
+
+Run `python -m unittest discover -s tests -p test_local_installer.py` for its
+failure scenarios. The real Core YAML/HTTP-loader case uses the current Python
+when Home Assistant is installed, or the interpreter named by `HA_CORE_PYTHON`.
+It is skipped otherwise; the fake-Docker cases never contact a daemon.
