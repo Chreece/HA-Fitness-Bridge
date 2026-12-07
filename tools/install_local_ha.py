@@ -31,6 +31,7 @@ import uuid
 COMPONENT = "custom_components/fitness_bridge"
 MAX_BYTES = 128 * 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{40}")
+LEGACY_STAGE = re.compile(r"\.fitness-bridge-stage-[0-9a-f]{32}")
 OFFICIAL_IMAGES = {"ghcr.io/home-assistant/home-assistant", "homeassistant/home-assistant",
                    "docker.io/homeassistant/home-assistant"}
 
@@ -377,6 +378,44 @@ def best_effort_journal(directory, values):
         log("Could not update the journal; continuing required rollback/restart")
 
 
+def isolate_legacy_stages(config, parent, run):
+    """Retain old installer staging trees outside HA's integration discovery.
+
+    A dot prefix does not hide a directory from Core's custom-component loader.
+    Only the old installer's exact generated name and manifest are eligible;
+    unrelated duplicate integrations must be resolved explicitly.
+    """
+    candidates = []
+    for path in parent.iterdir():
+        if path.name == "fitness_bridge":
+            continue
+        manifest_path = path / "manifest.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict) or manifest.get("domain") != "fitness_bridge":
+            continue
+        if not LEGACY_STAGE.fullmatch(path.name):
+            raise DeployError("Another directory declares fitness_bridge: " + path.name)
+        no_symlinks(path)
+        inventory(path)
+        candidates.append(path)
+    relocated = []
+    for path in candidates:
+        retained = config / (".fitness-bridge-retained-" + uuid.uuid4().hex)
+        record = {"source": str(path), "retained": str(retained)}
+        # Record the destination before moving, so interrupted repairs remain
+        # recoverable. Both paths are on the verified configuration filesystem.
+        relocated.append(record)
+        write_journal(run, {"phase": "isolating_legacy_stages", "legacy_stages": relocated})
+        atomic_rename(path, retained, exchange=False)
+        log("Retained legacy staging tree outside integration discovery: " + str(retained))
+    return relocated
+
+
 COMPILE = """import base64,importlib.metadata,json,sys
 rows=json.load(sys.stdin)
 for name,data in rows.items(): compile(base64.b64decode(data),name,'exec')
@@ -432,6 +471,41 @@ for name,value in expected.items():
  if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=value['sha256'] or stat.S_IMODE(path.stat().st_mode)!=value['mode']: ok=False
 print(json.dumps({'verified':ok}))
 """
+LOAD = """import asyncio,json,pathlib,sys
+from homeassistant import loader
+from homeassistant.core import HomeAssistant
+async def check():
+ hass=HomeAssistant('/config')
+ loader.async_setup(hass)
+ loader.async_mount_config_dir(hass)
+ try:
+  for path in pathlib.Path('/config/custom_components').glob('*/manifest.json'):
+   if path.parent.name=='fitness_bridge': continue
+   try: manifest=json.loads(path.read_text())
+   except (OSError,ValueError): continue
+   if isinstance(manifest,dict) and manifest.get('domain')=='fitness_bridge':
+    return {'loaded':False,'error':'duplicate_component','package':path.parent.name}
+  integration=await loader.async_get_integration(hass,'fitness_bridge')
+  if integration.pkg_path!='custom_components.fitness_bridge':
+   return {'loaded':False,'error':'unexpected_package','package':integration.pkg_path}
+  if integration.file_path.resolve()!=pathlib.Path('/config/custom_components/fitness_bridge').resolve():
+   return {'loaded':False,'error':'unexpected_component_path'}
+  if integration.version!=sys.argv[1]:
+   return {'loaded':False,'error':'unexpected_component_version'}
+  component=await integration.async_get_component()
+  if not callable(getattr(component,'async_setup_entry',None)):
+   return {'loaded':False,'error':'missing_config_entry_setup'}
+  for platform in ('config_flow','sensor','button'):
+   await integration.async_get_platform(platform)
+  return {'loaded':True,'package':integration.pkg_path,'version':integration.version,
+          'platforms':['config_flow','sensor','button']}
+ except Exception as error:
+  return {'loaded':False,'error':type(error).__name__,
+          'module':getattr(error,'name',None)}
+ finally:
+  await hass.async_stop(force=True)
+print(json.dumps(asyncio.run(check())))
+"""
 PROBE = """import json,pathlib,ssl,sys,urllib.request,urllib.error
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*args,**kwargs): return None
@@ -446,6 +520,21 @@ except urllib.error.HTTPError as error: status=error.code
 except (OSError,ValueError): status=0
 print(json.dumps({'ready':ok and status in (200,401),'status':status}))
 """
+
+
+def verify_component_load(docker, container_id, expected_version):
+    result = json.loads(docker.run(
+        ["exec", container_id, "python3", "-c", LOAD, expected_version], timeout=60))
+    if (result.get("loaded") is not True or result.get("package") != "custom_components.fitness_bridge"
+            or result.get("version") != expected_version
+            or result.get("platforms") != ["config_flow", "sensor", "button"]):
+        # Only class/module/package identifiers are reported. Do not print an
+        # arbitrary exception message which could contain configuration secrets.
+        identifiers = {key: value for key in ("error", "module", "package")
+                       if isinstance(value := result.get(key), str)
+                       and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", value)}
+        raise DeployError("Home Assistant component loader/import failed: " + json.dumps(identifiers))
+    return result
 
 
 def ready(docker, container_id, expected_version, timeout, endpoint):
@@ -533,8 +622,14 @@ def deploy(options, docker=None):
             with tarfile.open(run / "previous-component.tar", "w", format=tarfile.PAX_FORMAT) as backup:
                 for path in [target, *entries]:
                     backup.add(path, arcname="fitness_bridge" + ("/" + str(path.relative_to(target)) if path != target else ""), recursive=False)
-        stage = parent / (".fitness-bridge-stage-" + uuid.uuid4().hex)
+        legacy_stages = isolate_legacy_stages(config, parent, run)
+        # Core scans every directory directly under custom_components, including
+        # hidden ones. Keep both the candidate and exchanged old tree outside it
+        # throughout activation, restart, rollback and cross-filesystem retention.
+        stage = config / (".fitness-bridge-stage-" + uuid.uuid4().hex)
         stage.mkdir(mode=0o700)
+        if stage.stat().st_dev != parent.stat().st_dev:
+            raise DeployError("Staging and live component must share the verified configuration filesystem")
         for name, (data, mode) in files.items():
             path = stage / name
             path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -551,7 +646,8 @@ def deploy(options, docker=None):
         details = {"phase": "prepared", "revision": options.revision, "tree": options.tree,
             "component_tree": options.component_tree, "container_id": container_id, "image": image,
             "config": str(config), "target": str(target), "stage": str(stage), "previous_version": previous,
-            "new_version": manifest["version"], "had_previous_component": existed}
+            "new_version": manifest["version"], "had_previous_component": existed,
+            "legacy_stages": legacy_stages}
         write_journal(run, details)
         # Refuse a changed daemon/container/mount association before touching the
         # live component. Signals are delayed only across the atomic swap/flag.
@@ -572,6 +668,8 @@ def deploy(options, docker=None):
         verified = json.loads(docker.run(["exec", "-i", container_id, "python3", "-c", VERIFY], data=json.dumps(expected).encode()))
         if verified.get("verified") is not True:
             raise DeployError("Installed component files do not match inside the exact container")
+        verify_component_load(docker, container_id, manifest["version"])
+        log("Core discovered the canonical component and imported its config flow, sensors and controls")
         log("Installed pinned component " + manifest["version"] + "; restarting exact container " + container_id[:12])
         docker.run(["restart", "--time", "30", container_id], timeout=75)
         if not ready(docker, container_id, manifest["version"], options.ready_timeout, endpoint):
@@ -579,8 +677,9 @@ def deploy(options, docker=None):
         verified = json.loads(docker.run(["exec", "-i", container_id, "python3", "-c", VERIFY], data=json.dumps(expected).encode()))
         if verified.get("verified") is not True:
             raise DeployError("Installed component changed during Home Assistant startup")
-        write_journal(run, {**details, "phase": "succeeded"})
-        log("HA API ready and installed manifest verified; live Fitness pairing/entities were not tested")
+        loaded = verify_component_load(docker, container_id, manifest["version"])
+        write_journal(run, {**details, "phase": "succeeded", "component_import": loaded})
+        log("HA API ready; canonical Core component/platform imports and installed bytes verified; live Fitness pairing/entities were not tested")
         log("Retained backup and journal: " + str(run))
         return run
     except BaseException as error:
@@ -596,8 +695,13 @@ def deploy(options, docker=None):
                 best_effort_journal(run, {**details, "phase": "restored_waiting_for_ha", "failure": type(error).__name__})
                 docker.run(["restart", "--time", "30", container_id], timeout=75)
                 recovered = ready(docker, container_id, previous, options.ready_timeout, endpoint)
+                if recovered and previous:
+                    try:
+                        verify_component_load(docker, container_id, previous)
+                    except (DeployError, ValueError):
+                        recovered = False
                 best_effort_journal(run, {**details, "phase": "rolled_back" if recovered else "rollback_not_ready"})
-                log("Previous component restored; HA API " + ("ready" if recovered else "not ready; inspect the retained journal"))
+                log("Previous component restored; HA readiness/import " + ("verified" if recovered else "not verified; inspect the retained journal"))
             except BaseException as rollback_error:
                 if run:
                     best_effort_journal(run, {**details, "phase": "rollback_failed", "failure": type(rollback_error).__name__})
@@ -607,7 +711,8 @@ def deploy(options, docker=None):
         os.close(lock)
         # Retain exact old/failed trees, including modes/owners. Never broadly
         # delete an existing component. Across filesystems retain the hidden
-        # staging path and record it instead of copying/deleting it implicitly.
+        # staging path outside custom_components instead of copying/deleting it
+        # implicitly. A retained tree must never become another HA integration.
         if stage is not None and stage.exists() and run is not None:
             retained = run / "retained-component"
             try:
@@ -616,7 +721,7 @@ def deploy(options, docker=None):
                 if error.errno != errno.EXDEV:
                     log("Retained staging tree: " + str(stage))
                 else:
-                    log("Retained original/failed tree on its filesystem: " + str(stage))
+                    log("Retained original/failed tree outside integration discovery: " + str(stage))
             else:
                 log("Retained exact component tree: " + str(retained))
 

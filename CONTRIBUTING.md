@@ -63,10 +63,24 @@ Before a release, also test against a real Home Assistant installation and a com
 component installer. It accepts a full unprefixed Git archive and exact commit,
 tree and component-tree IDs. It verifies the actual HA configuration bind,
 retains the old component, performs an atomic replacement, restarts the identified
-container and rolls back on failure. Its success covers installed source bytes
-and HA API readiness; live pairing and authorized profile entities still require
+container and rolls back on failure. Its success covers installed source bytes,
+HA API readiness and an isolated Core loader check inside the same container:
+the canonical `custom_components.fitness_bridge` package, its config flow,
+sensor platform and button platform must import successfully before and after
+restart. This does not start a second HA server or connect the bridge to Fitness.
+Live config-entry setup, pairing and authorized profile entities still require
 acceptance in the user's configuration. Conservative unsupported mount/HTTP
 configurations fail before component replacement.
+
+Staging and exchanged rollback trees stay **outside `custom_components`** at
+every point, including when the backup directory is on another filesystem.
+Core scans hidden directories too: a staging manifest declaring the same domain
+can replace the canonical loader entry and produce an import of
+`custom_components..fitness-bridge-stage-…`. The installer retains legacy trees
+with its exact generated name and a matching manifest outside discovery before
+restarting. It preserves their files and modes and records their new paths in
+the backup journal. An unrelated duplicate domain is rejected before activation;
+the installer does not remove another integration or user-created backup.
 
 Compose association is verified against the resolved project, service, image
 reference and actual writable `/config` bind. Legacy `config_files` label text
@@ -82,4 +96,8 @@ host/container inode and configuration hash must agree before installation.
 Run `python -m unittest discover -s tests -p test_local_installer.py` for its
 failure scenarios. The real Core YAML/HTTP-loader case uses the current Python
 when Home Assistant is installed, or the interpreter named by `HA_CORE_PYTHON`.
-It is skipped otherwise; the fake-Docker cases never contact a daemon.
+It is skipped otherwise; the fake-Docker cases never contact a daemon. The real
+Core cases also reproduce the hidden-directory collision in the affected scan
+order and import the actual packaged component with the production gate. An
+API-ready process with a failed component import must roll back, not report
+successful integration setup.

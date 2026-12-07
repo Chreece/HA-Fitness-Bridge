@@ -1,10 +1,12 @@
 """Local installer failure tests; never contact a Docker daemon or HA host."""
 import copy
+import errno
 import importlib.util
 import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,9 +22,11 @@ SPEC.loader.exec_module(helper)
 
 
 class FakeDocker:
-    def __init__(self, compose, config, *, fail_ready=False):
+    def __init__(self, compose, config, *, fail_ready=False, fail_import=False, fail_import_after_restart=False):
         self.config = config
         self.fail_ready = fail_ready
+        self.fail_import = fail_import
+        self.fail_import_after_restart = fail_import_after_restart
         self.restarts = []
         self.calls = []
         self.rows = [{"Id": "a" * 64, "Config": {"Image": "ghcr.io/home-assistant/home-assistant:stable",
@@ -67,6 +71,13 @@ class FakeDocker:
                 assert helper.hashlib.sha256(path.read_bytes()).hexdigest() == expected["sha256"]
                 assert path.stat().st_mode & 0o777 == expected["mode"]
             return json.dumps({"verified": True})
+        if code == helper.LOAD:
+            version = json.loads((self.config / helper.COMPONENT / "manifest.json").read_text())["version"]
+            assert args[-1] == version
+            if version == "0.32.0a1" and (self.fail_import or self.fail_import_after_restart and self.restarts):
+                return json.dumps({"loaded": False, "error": "ModuleNotFoundError", "module": "custom_components."})
+            return json.dumps({"loaded": True, "package": "custom_components.fitness_bridge", "version": version,
+                               "platforms": ["config_flow", "sensor", "button"]})
         assert code == helper.PROBE
         assert args[-1] == "https://127.0.0.1:9443/api/"
         version = json.loads((self.config / helper.COMPONENT / "manifest.json").read_text())["version"]
@@ -128,6 +139,68 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((unrelated / "keep.txt").read_text(), "untouched")
         self.assertEqual(json.loads((run / "status.json").read_text())["phase"], "succeeded")
         self.assertEqual(len(docker.restarts), 1)
+
+    def test_only_one_fitness_component_is_discoverable_during_restart(self):
+        case = self
+        class InspectRestart(FakeDocker):
+            def run(self, args, **kwargs):
+                if args[0] == "restart":
+                    candidates = [p.parent.name for p in (self.config / "custom_components").glob("*/manifest.json")
+                                  if json.loads(p.read_text()).get("domain") == "fitness_bridge"]
+                    case.assertEqual(candidates, ["fitness_bridge"])
+                return super().run(args, **kwargs)
+        helper.deploy(self.options, InspectRestart(self.compose, self.config))
+
+    def test_existing_installer_stage_is_retained_outside_discovery_before_restart(self):
+        legacy = self.target.parent / (".fitness-bridge-stage-" + "b" * 32)
+        shutil.copytree(self.target, legacy)
+        (legacy / "__init__.py").chmod(0o640)
+        docker = FakeDocker(self.compose, self.config)
+        run = helper.deploy(self.options, docker)
+        journal = json.loads((run / "status.json").read_text())
+        self.assertFalse(legacy.exists())
+        self.assertEqual(len(journal["legacy_stages"]), 1)
+        retained = Path(journal["legacy_stages"][0]["retained"])
+        self.assertEqual(retained.parent, self.config)
+        self.assertEqual((retained / "__init__.py").read_text(), "VERSION = 'old'\n")
+        self.assertEqual((retained / "__init__.py").stat().st_mode & 0o777, 0o640)
+
+    def test_unrelated_duplicate_manifest_is_not_moved_or_activated(self):
+        duplicate = self.target.parent / "my-fitness-backup"
+        shutil.copytree(self.target, duplicate)
+        docker = FakeDocker(self.compose, self.config)
+        with self.assertRaisesRegex(helper.DeployError, "Another directory declares fitness_bridge"):
+            helper.deploy(self.options, docker)
+        self.assertFalse(docker.restarts)
+        self.assertEqual((self.target / "__init__.py").read_text(), "VERSION = 'old'\n")
+        self.assertTrue(duplicate.exists())
+
+    def test_cross_filesystem_backup_retention_cannot_register_a_duplicate(self):
+        original_rename = os.rename
+        def cross_filesystem(source, target, *args, **kwargs):
+            if Path(target).name == "retained-component":
+                raise OSError(errno.EXDEV, "fixture other filesystem")
+            return original_rename(source, target, *args, **kwargs)
+        docker = FakeDocker(self.compose, self.config)
+        with patch.object(helper.os, "rename", cross_filesystem):
+            run = helper.deploy(self.options, docker)
+        journal = json.loads((run / "status.json").read_text())
+        retained = Path(journal["stage"])
+        self.assertTrue(retained.is_dir())
+        self.assertEqual(retained.parent, self.config)
+        self.assertFalse(any(self.target.parent.glob(".fitness-bridge-stage-*")))
+        self.assertEqual((retained / "__init__.py").read_text(), "VERSION = 'old'\n")
+
+    def test_component_import_failure_rolls_back_even_when_api_is_healthy(self):
+        for after_restart in (False, True):
+            with self.subTest(after_restart=after_restart):
+                docker = FakeDocker(self.compose, self.config,
+                    fail_import=not after_restart, fail_import_after_restart=after_restart)
+                with self.assertRaisesRegex(helper.DeployError, "component loader/import failed"):
+                    helper.deploy(self.options, docker)
+                self.assertEqual(len(docker.restarts), 2 if after_restart else 1)
+                self.assertEqual((self.target / "__init__.py").read_text(), "VERSION = 'old'\n")
+                self.assertFalse(any(self.target.parent.glob(".fitness-bridge-stage-*")))
 
     def test_ambiguous_containers_fail_before_mutation(self):
         docker = FakeDocker(self.compose, self.config)
@@ -239,6 +312,71 @@ class InstallerTests(unittest.TestCase):
             helper.deploy(self.options, docker)
         self.assertEqual(len(docker.restarts), 2)
         self.assertEqual((self.target / "__init__.py").read_text(), "VERSION = 'old'\n")
+
+    def run_core(self, code, *arguments):
+        core_python = os.environ.get("HA_CORE_PYTHON")
+        if not core_python:
+            if importlib.util.find_spec("homeassistant") is None:
+                self.skipTest("Optional Core loader check needs Home Assistant or HA_CORE_PYTHON")
+            core_python = sys.executable
+        result = subprocess.run([str(core_python), "-c", code, *arguments], cwd=self.config,
+            capture_output=True, text=True, timeout=30, check=True)
+        return json.loads(result.stdout)
+
+    def test_real_core_loader_reproduces_hidden_stage_module_error(self):
+        legacy = self.target.parent / (".fitness-bridge-stage-" + "a" * 32)
+        shutil.copytree(self.target, legacy)
+        # Directory iteration has no ordering contract. Exercise the order in
+        # which the old installer's duplicate manifest wins; Core's loader and
+        # Python import machinery are real, only enumeration order is controlled.
+        code = '''import asyncio,json,pathlib
+from unittest.mock import patch
+from homeassistant import loader
+from homeassistant.core import HomeAssistant
+async def check():
+ hass=HomeAssistant(str(pathlib.Path.cwd())); loader.async_setup(hass); loader.async_mount_config_dir(hass)
+ original=pathlib.Path.iterdir
+ def order(path):
+  rows=list(original(path))
+  return iter(sorted(rows,key=lambda item:item.name!='fitness_bridge')) if path==pathlib.Path.cwd()/'custom_components' else iter(rows)
+ try:
+  with patch.object(pathlib.Path,'iterdir',order):
+   integration=(await loader.async_get_custom_components(hass))['fitness_bridge']
+  try: await integration.async_get_component()
+  except ModuleNotFoundError as error:
+   return {'package':integration.pkg_path,'error':str(error),'missing':error.name}
+  raise AssertionError('The duplicate should not be importable')
+ finally: await hass.async_stop(force=True)
+print(json.dumps(asyncio.run(check())))
+'''
+        result = self.run_core(code)
+        self.assertEqual(result["package"], "custom_components." + legacy.name)
+        self.assertEqual(result["missing"], "custom_components.")
+        self.assertEqual(result["error"], "No module named 'custom_components.'")
+
+    def test_real_core_import_gate_loads_actual_component_and_rejects_bad_import(self):
+        shutil.rmtree(self.target)
+        source = Path(__file__).resolve().parents[1] / helper.COMPONENT
+        shutil.copytree(source, self.target, ignore=shutil.ignore_patterns("__pycache__"))
+        version = json.loads((self.target / "manifest.json").read_text())["version"]
+        code = helper.LOAD.replace("'/config", "'" + str(self.config))
+        loaded = self.run_core(code, version)
+        self.assertTrue(loaded["loaded"], loaded)
+        self.assertEqual(loaded["package"], "custom_components.fitness_bridge")
+        self.assertEqual(loaded["platforms"], ["config_flow", "sensor", "button"])
+        legacy = self.target.parent / (".fitness-bridge-stage-" + "b" * 32)
+        shutil.copytree(self.target, legacy)
+        rejected = self.run_core(code, version)
+        self.assertFalse(rejected["loaded"])
+        self.assertEqual(rejected["error"], "duplicate_component")
+        legacy.rename(self.config / legacy.name)
+        self.assertTrue(self.run_core(code, version)["loaded"])
+        with (self.target / "__init__.py").open("a") as stream:
+            stream.write("\nimport fitness_missing_dependency_fixture\n")
+        rejected = self.run_core(code, version)
+        self.assertFalse(rejected["loaded"])
+        self.assertEqual(rejected["error"], "ModuleNotFoundError")
+        self.assertEqual(rejected["module"], "fitness_missing_dependency_fixture")
 
     def test_real_core_loader_resolves_secret_port_and_local_api_probe(self):
         core_python = os.environ.get("HA_CORE_PYTHON")
